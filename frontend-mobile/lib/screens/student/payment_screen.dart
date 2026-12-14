@@ -10,8 +10,10 @@ import '../../widgets/app_widgets.dart';
 import '../../widgets/custom_button.dart';
 import 'order_qr_screen.dart';
 
-/// Paiement Konnect : POST /payments/init -> payUrl ouvert dans le navigateur ;
-/// pendant ce temps on interroge GET /payments/:orderId/status jusqu'à "paid".
+/// Paiement : POST /payments/init.
+/// - mode simulation : la commande est payée tout de suite (aucun lien à ouvrir) ;
+/// - mode DHMAD : payUrl ouvert dans le navigateur, puis on interroge
+///   GET /payments/:orderId/status jusqu'à "paid".
 class PaymentScreen extends StatefulWidget {
   final String orderId;
   final String title;
@@ -45,6 +47,13 @@ class _PaymentScreenState extends State<PaymentScreen> with WidgetsBindingObserv
     if (state == AppLifecycleState.resumed && !_paid) _check(); // retour du navigateur
   }
 
+  void _markPaid() {
+    _timer?.cancel();
+    if (!mounted) return;
+    context.read<OrdersProvider>().load();
+    setState(() => _paid = true);
+  }
+
   Future<void> _start() async {
     setState(() {
       _starting = true;
@@ -52,13 +61,21 @@ class _PaymentScreenState extends State<PaymentScreen> with WidgetsBindingObserv
     });
     try {
       final init = await PaymentService.init(widget.orderId);
-      _payUrl = init.payUrl;
-      await _open();
-      _timer?.cancel();
-      _timer = Timer.periodic(const Duration(seconds: 3), (_) => _check());
+      if (init.alreadyPaid) {
+        _markPaid();
+      } else if (init.payUrl == null) {
+        _error = 'Aucun lien de paiement reçu. Veuillez réessayer.';
+      } else {
+        _payUrl = init.payUrl;
+        await _open();
+        _timer?.cancel();
+        _timer = Timer.periodic(const Duration(seconds: 3), (_) => _check());
+      }
     } on ApiException catch (e) {
       if (e.status == 409) {
-        await _check(); // déjà payée
+        // Déjà payée, ou pas encore acceptée par le commerçant.
+        await _check();
+        if (!_paid) _error = e.message;
       } else {
         _error = e.message;
       }
@@ -70,17 +87,13 @@ class _PaymentScreenState extends State<PaymentScreen> with WidgetsBindingObserv
     final url = _payUrl;
     if (url == null) return;
     final ok = await launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication);
-    if (!ok && mounted) setState(() => _error = 'Impossible d’ouvrir la page de paiement.');
+    if (!ok && mounted) setState(() => _error = "Impossible d'ouvrir la page de paiement.");
   }
 
   Future<void> _check() async {
     try {
       final s = await PaymentService.status(widget.orderId);
-      if (s.isPaid && mounted) {
-        _timer?.cancel();
-        context.read<OrdersProvider>().load();
-        setState(() => _paid = true);
-      }
+      if (s.isPaid && mounted) _markPaid();
     } catch (_) {
       // nouvel essai au prochain tick
     }
@@ -141,7 +154,7 @@ class _PaymentScreenState extends State<PaymentScreen> with WidgetsBindingObserv
         const SizedBox(height: 24),
         PrimaryButton(label: 'Rouvrir la page de paiement', icon: Icons.open_in_new, onPressed: _open),
         const SizedBox(height: 10),
-        OutlinedButton(onPressed: _check, child: const Text('J’ai payé, vérifier')),
+        OutlinedButton(onPressed: _check, child: const Text("J'ai payé, vérifier")),
       ]);
     }
 

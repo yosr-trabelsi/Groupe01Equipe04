@@ -11,7 +11,7 @@ enum AuthStatus { loading, signedOut, signedIn }
 class AuthProvider extends ChangeNotifier {
   AuthStatus status = AuthStatus.loading;
   AppUser? user;
-  String? notice; 
+  String? notice;
   StreamSubscription<User?>? _sub;
 
   AuthProvider() {
@@ -60,9 +60,20 @@ class AuthProvider extends ChangeNotifier {
     required String email,
     required String password,
     String? phone,
+    String role = 'student',
+    String? businessName,
+    String? address,
   }) async {
     try {
-      await AuthService.register(name: name, email: email, password: password, phone: phone);
+      await AuthService.register(
+        name: name,
+        email: email,
+        password: password,
+        phone: phone,
+        role: role,
+        businessName: businessName,
+        address: address,
+      );
       return null;
     } on ApiException catch (e) {
       return e.message;

@@ -13,25 +13,34 @@ class AuthService {
       _auth.signInWithEmailAndPassword(email: email.trim(), password: password);
 
   /// POST /api/auth/register (public) : crée le compte Firebase + le profil Firestore.
-  /// Même corps que le web (Register.jsx) avec role = student, puis on ouvre la session.
+  /// role = 'student' (connexion immédiate) ou 'merchant' (en attente de l'admin).
   static Future<void> register({
     required String name,
     required String email,
     required String password,
     String? phone,
+    String role = 'student',
+    String? businessName,
+    String? address,
   }) async {
+    final isMerchant = role == 'merchant';
     await ApiService.post(
       '/auth/register',
       {
         'name': name.trim(),
         'email': email.trim(),
         'password': password,
-        'role': 'student',
+        'role': isMerchant ? 'merchant' : 'student',
         if (phone != null && phone.trim().isNotEmpty) 'phone': phone.trim(),
+        if (isMerchant) 'businessName': (businessName ?? '').trim(),
+        if (isMerchant) 'address': (address ?? '').trim(),
       },
       auth: false,
     );
-    await signIn(email, password);
+    // Un étudiant est connecté tout de suite. Un commerçant attend l'approbation.
+    if (!isMerchant) {
+      await signIn(email, password);
+    }
   }
 
   /// GET /api/auth/me
