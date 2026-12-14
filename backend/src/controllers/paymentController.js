@@ -1,181 +1,469 @@
-const { db } = require('../config/firebase');
+
+const firebase = require('../config/firebase');
+const { db } = firebase;
+const auth = firebase.auth || require('firebase-admin').auth();
+const qrTokenService = require('../services/qrTokenService');
 const paymentService = require('../services/paymentService');
 const notificationService = require('../services/notificationService');
 const emailService = require('../services/emailService');
-const qrTokenService = require('../services/qrTokenService');
 
-const PENDING_ORDER_STATUSES = new Set(['pending', 'pending_payment']);
-const PAID_ORDER_STATUS = 'confirmed';
-const isMockRef = (ref) => process.env.PAYMENT_MOCK === 'true' && String(ref).startsWith('mock_');
+const COLLECTIONS = {
+  classic: 'orders',
+  surprise: 'surpriseBasketOrders'
+};
 
-const httpError = (status, message) => Object.assign(new Error(message), { status });
+const ACCEPTED_STATUSES = ['accepted', 'confirmed'];
+
+const httpError = (status, message) =>
+  Object.assign(new Error(message), { status });
 
 const handle = (res, next, err) =>
-  err.status ? res.status(err.status).json({ message: err.message }) : next(err);
+  err.status
+    ? res.status(err.status).json({ message: err.message })
+    : next(err);
+
+const isAccepted = status =>
+  ACCEPTED_STATUSES.includes(status);
+
+function getCollection(orderType) {
+  const collection = COLLECTIONS[orderType || 'classic'];
+
+  if (!collection) {
+    throw httpError(400, 'Type de commande invalide');
+  }
+
+  return collection;
+}
+
+// CampusSave et DHMAD utilisent les montants en TND.
+function getAmountTnd(order) {
+  const total = Number(
+    order.totalPrice ?? order.total ?? order.amount
+  );
+
+  if (!Number.isFinite(total) || total <= 0) {
+    throw httpError(422, 'Montant de la commande invalide');
+  }
+
+  return Number(total.toFixed(3));
+}
 
 function toMillimes(order) {
-  const total = order.totalPrice ?? order.total ?? order.amount;
-  if (typeof total !== 'number' || !(total > 0)) throw httpError(422, 'Montant de la commande invalide');
-  return Math.round(total * 1000);
+  return Math.round(getAmountTnd(order) * 1000);
 }
 
-async function sendReceipt(orderId, order) {
-  const userSnap = await db.collection('users').doc(order.studentId).get();
-  const user = userSnap.data() || {};
-  if (!user.email) return;
-  let qrImage = null;
+function getOrderTitle(order) {
+  return order.offerTitle || order.basketTitle || 'Commande CampusSave';
+}
+
+// Vérification des informations retournées par DHMAD.
+function isValidCompletedCharge(details, order, paymentRef) {
+  if (details?.status !== 'completed') return false;
+
+  if (details.merchantReference !== paymentRef) return false;
+
+  if (details.currency !== 'TND') return false;
+
+  const expectedAmount = getAmountTnd(order);
+  const actualAmount = Number(details.amount);
+
+  return (
+    Number.isFinite(actualAmount) &&
+    Math.abs(actualAmount - expectedAmount) < 0.001
+  );
+}
+async function sendPaymentEmail(order, orderId) {
   try {
-    qrImage = (await qrTokenService.generateOrderQr(orderId)).qrImage;
-  } catch (e) {
-    console.error('QR pour le reçu impossible :', e.message);
+    if (!auth || !order.studentId) return;
+
+    const user = await auth.getUser(order.studentId);
+
+    if (!user.email) {
+      console.warn('Aucun e-mail associé à cet étudiant.');
+      return;
+    }
+
+    let qrImage = null;
+    try {
+      qrImage = (await qrTokenService.generateOrderQr(orderId)).qrImage;
+    } catch (error) {
+      console.error('QR pour le reçu impossible :', error.message);
+    }
+
+    await emailService.sendPaymentConfirmationEmail({
+      to: user.email,
+      studentName: order.studentName || user.displayName,
+      businessName: order.businessName,
+      orderTitle: getOrderTitle(order),
+      quantity: order.quantity,
+      amount: order.totalPrice ?? order.total ?? order.amount,
+      orderId,
+      qrImage
+    });
+  } catch (error) {
+    console.error('Erreur e-mail de paiement :', error.message);
   }
-  await emailService.sendPaymentReceipt({
-    to: user.email,
-    name: user.name,
-    orderId,
-    offerTitle: order.offerTitle,
-    quantity: order.quantity,
-    totalPrice: order.totalPrice,
-    qrImage,
-  });
 }
-async function confirmPayment(paymentRef, { mockPay = false } = {}) {
-  const found = await db.collection('orders').where('paymentRef', '==', paymentRef).limit(1).get();
-  if (found.empty) return { found: false };
-  const orderRef = found.docs[0].ref;
 
-  if (isMockRef(paymentRef)) {
-    if (!mockPay) return { found: true, completed: false };
-  } else {
-    const details = await paymentService.getPaymentDetails(paymentRef);
-    if (!paymentService.isCompleted(details))
-      return { found: true, completed: false, konnectStatus: details?.status };
-  }
+function notifyPayment(order, orderId) {
+  notificationService
+    .sendToUser({
+      uid: order.studentId,
+      title: 'Paiement confirmé',
+      body: 'Ta commande est payée. Ton QR Code est disponible dans ton espace CampusSave.',
+      data: {
+        orderId,
+        status: 'accepted'
+      }
+    })
+    .catch(error => {
+      console.error('Notification échouée :', error.message);
+    });
 
-  const { already, order } = await db.runTransaction(async (tx) => {
-    const snap = await tx.get(orderRef);
-    const data = snap.data();
-    if (data.paymentStatus === 'paid') return { already: true, order: data };
-
-    const update = { paymentStatus: 'paid', paidAt: new Date().toISOString() };
-    if (!data.status || PENDING_ORDER_STATUSES.has(data.status)) update.status = PAID_ORDER_STATUS;
-    tx.update(orderRef, update);
-    return { already: false, order: data };
-  });
-
-  if (!already) {
+  if (order.merchantId) {
     notificationService
       .sendToUser({
-        uid: order.studentId,
-        title: 'Paiement confirmé',
-        body: 'Ta commande est payée. Présente ton QR Code au commerçant.',
-        data: { orderId: orderRef.id },
+        uid: order.merchantId,
+        title: 'Nouvelle commande payée',
+        body: `${getOrderTitle(order)} × ${order.quantity || 1} : à préparer pour le retrait.`,
+        data: {
+          orderId,
+          status: 'paid'
+        }
       })
-      .catch((e) => console.error('Notification échouée :', e.message));
-
-    if (order.merchantId) {
-      notificationService
-        .sendToUser({
-          uid: order.merchantId,
-          title: 'Nouvelle commande payée',
-          body: `${order.offerTitle || 'Une offre'} × ${order.quantity || 1} : à préparer pour le retrait.`,
-          data: { orderId: orderRef.id },
-        })
-        .catch((e) => console.error('Notification commerçant échouée :', e.message));
-    }
-
-    sendReceipt(orderRef.id, order).catch((e) => console.error('Email de reçu échoué :', e.message));
+      .catch(error => {
+        console.error('Notification commerçant échouée :', error.message);
+      });
   }
-  return { found: true, completed: true, already };
+
+  sendPaymentEmail(order, orderId);
 }
 
-exports.initPayment = async (req, res, next) => {
-  try {
-    const { PUBLIC_API_URL, WEB_URL } = process.env;
-    if (!PUBLIC_API_URL) throw httpError(500, 'PUBLIC_API_URL manquant dans .env');
 
-    const orderRef = db.collection('orders').doc(req.body.orderId);
-    const snap = await orderRef.get();
-    if (!snap.exists) throw httpError(404, 'Commande introuvable');
+async function markOrderAsPaid(
+  orderRef,
+  expectedPaymentRef = null,
+  provider = 'dhmad'
+) {
+  return db.runTransaction(async tx => {
+    const snap = await tx.get(orderRef);
+
+    if (!snap.exists) {
+      throw httpError(404, 'Commande introuvable');
+    }
 
     const order = snap.data();
-    if (order.studentId !== req.user.uid) throw httpError(403, 'Accès refusé');
-    if (order.paymentStatus === 'paid') throw httpError(409, 'Commande déjà payée');
 
-    const apiBase = PUBLIC_API_URL.replace(/\/+$/, '');
-    let payUrl;
-    let paymentRef;
-
-    if (process.env.PAYMENT_MOCK === 'true') {
-      toMillimes(order); 
-      paymentRef = `mock_${snap.id}_${Date.now()}`;
-      payUrl = `${apiBase}/api/payments/webhook?payment_ref=${paymentRef}`;
-    } else {
-      const web = WEB_URL || 'http://localhost:5173';
-      ({ payUrl, paymentRef } = await paymentService.initPayment({
-        amountMillimes: toMillimes(order),
-        orderId: snap.id,
-        description: `Commande CampusSave ${snap.id}`,
-        webhookUrl: `${apiBase}/api/payments/webhook`,
-        successUrl: process.env.KONNECT_SUCCESS_URL || `${web}/payment/success?orderId=${snap.id}`,
-        failUrl: process.env.KONNECT_FAIL_URL || `${web}/payment/fail?orderId=${snap.id}`,
-      }));
+    if (
+      expectedPaymentRef &&
+      order.paymentRef !== expectedPaymentRef
+    ) {
+      throw httpError(409, 'Référence de paiement invalide');
     }
+
+    // Vérifier d'abord si la commande est déjà payée.
+    if (order.paymentStatus === 'paid') {
+      return {
+        already: true,
+        order
+      };
+    }
+
+    if (!isAccepted(order.status)) {
+      throw httpError(
+        409,
+        'Le commerçant doit accepter la réservation avant le paiement.'
+      );
+    }
+
+    tx.update(orderRef, {
+      paymentStatus: 'paid',
+      paymentProvider: provider,
+      paidAt: new Date().toISOString()
+    });
+
+    return {
+      already: false,
+      order
+    };
+  });
+}
+
+// Création d'une session de paiement.
+exports.initPayment = async (req, res, next) => {
+  try {
+    const { orderId, orderType = 'classic' } = req.body;
+
+    if (typeof orderId !== 'string' || !orderId.trim()) {
+      throw httpError(400, 'orderId requis');
+    }
+
+    const collection = getCollection(orderType);
+    const orderRef = db.collection(collection).doc(orderId);
+    const snap = await orderRef.get();
+
+    if (!snap.exists) {
+      throw httpError(404, 'Commande introuvable');
+    }
+
+    const order = snap.data();
+
+    if (order.studentId !== req.user.uid) {
+      throw httpError(403, 'Accès refusé');
+    }
+
+    if (order.paymentStatus === 'paid') {
+      return res.json({
+        orderId,
+        orderType,
+        paymentStatus: 'paid',
+        status: order.status,
+        simulated: order.paymentProvider !== 'dhmad',
+        message: 'Commande déjà payée'
+      });
+    }
+
+    if (!isAccepted(order.status)) {
+      throw httpError(
+        409,
+        'Votre réservation doit être acceptée par le commerçant avant le paiement.'
+      );
+    }
+
+    const mode = (
+      process.env.PAYMENT_MODE || 'simulation'
+    ).toLowerCase();
+
+    // Mode simulation conservé comme solution de secours.
+    if (mode === 'simulation') {
+      const { already } = await markOrderAsPaid(
+        orderRef,
+        null,
+        'simulation'
+      );
+
+      if (!already) {
+        notifyPayment(order, orderId);
+      }
+
+      return res.json({
+        orderId,
+        orderType,
+        paymentStatus: 'paid',
+        status: order.status,
+        simulated: true,
+        message: 'Paiement simulé confirmé avec succès'
+      });
+    }
+
+    if (mode !== 'dhmad') {
+      throw httpError(
+        500,
+        'PAYMENT_MODE doit être simulation ou dhmad'
+      );
+    }
+
+    const web = process.env.WEB_URL || 'http://localhost:5173';
+
+    let studentEmail;
+
+    if (auth && order.studentId) {
+      try {
+        const user = await auth.getUser(order.studentId);
+        studentEmail = user.email;
+      } catch (error) {
+        console.warn(
+          'E-mail étudiant indisponible :',
+          error.message
+        );
+      }
+    }
+
+    const { payUrl, paymentRef, chargeId } =
+      await paymentService.initPayment({
+        amountMillimes: toMillimes(order),
+        orderId,
+        description: `Commande CampusSave ${orderId}`,
+        successUrl:
+          `${web}/payment/success?orderId=${encodeURIComponent(orderId)}&orderType=${orderType}`,
+        email: studentEmail
+      });
 
     await orderRef.update({
       paymentRef,
+      chargeId: chargeId || null,
       paymentStatus: 'pending',
-      paymentInitAt: new Date().toISOString(),
+      paymentProvider: 'dhmad',
+      paymentInitAt: new Date().toISOString()
     });
 
-    res.json({ payUrl, paymentRef });
-  } catch (err) { handle(res, next, err); }
+    return res.json({
+      orderId,
+      orderType,
+      payUrl,
+      paymentRef,
+      paymentStatus: 'pending',
+      status: order.status,
+      simulated: false
+    });
+
+  } catch (error) {
+    handle(res, next, error);
+  }
 };
 
+// Recherche d'une commande avec sa référence DHMAD.
+async function findOrderByPaymentRef(paymentRef) {
+  for (const collection of Object.values(COLLECTIONS)) {
+    const snapshot = await db
+      .collection(collection)
+      .where('paymentRef', '==', paymentRef)
+      .limit(1)
+      .get();
+
+    if (!snapshot.empty) {
+      return {
+        ref: snapshot.docs[0].ref,
+        order: snapshot.docs[0].data(),
+        orderId: snapshot.docs[0].id
+      };
+    }
+  }
+
+  return null;
+}
+
+// Endpoint conservé pour compatibilité.
 exports.webhook = async (req, res, next) => {
   try {
-    const ref = req.query.payment_ref;
-    if (typeof ref !== 'string' || !ref)
-      return res.status(400).json({ message: 'payment_ref requis' });
+    const paymentRef =
+      req.query.merchant_reference ||
+      req.query.merchantReference ||
+      req.query.payment_ref;
 
-    const mock = isMockRef(ref);
-    const result = await confirmPayment(ref, { mockPay: mock });
-    if (!result.found) return res.status(404).json({ message: 'Paiement inconnu' });
-
-    if (mock) {
-      return res.type('html').send(
-        '<!doctype html><html lang="fr"><head><meta charset="utf-8">' +
-        '<meta name="viewport" content="width=device-width,initial-scale=1"><title>Paiement simulé</title></head>' +
-        '<body style="font-family:Arial,sans-serif;text-align:center;padding:40px 20px;color:#222">' +
-        '<h1 style="color:#2e7d32">Paiement simulé confirmé ✅</h1>' +
-        '<p>Mode test CampusSave : aucun vrai paiement n\'a été effectué.</p>' +
-        '<p>Retournez dans l\'application.</p></body></html>'
-      );
+    if (typeof paymentRef !== 'string' || !paymentRef) {
+      throw httpError(400, 'Référence de paiement requise');
     }
-    res.json({ received: true, completed: result.completed });
-  } catch (err) { handle(res, next, err); }
+
+    const found = await findOrderByPaymentRef(paymentRef);
+
+    if (!found) {
+      throw httpError(404, 'Paiement inconnu');
+    }
+
+    const details = await paymentService.getPaymentDetails(paymentRef);
+
+    if (!isValidCompletedCharge(details, found.order, paymentRef)) {
+      return res.json({
+        received: true,
+        completed: false
+      });
+    }
+
+    const { already, order } = await markOrderAsPaid(
+      found.ref,
+      paymentRef,
+      'dhmad'
+    );
+
+    if (!already) {
+      notifyPayment(order, found.orderId);
+    }
+
+    return res.json({
+      received: true,
+      completed: true
+    });
+
+  } catch (error) {
+    handle(res, next, error);
+  }
 };
 
+// Vérification du paiement depuis l'application.
 exports.getPaymentStatus = async (req, res, next) => {
   try {
-    const orderRef = db.collection('orders').doc(req.params.orderId);
-    const snap = await orderRef.get();
-    if (!snap.exists) throw httpError(404, 'Commande introuvable');
+    const { orderId } = req.params;
+    const { orderType = 'classic' } = req.query;
 
-    let order = snap.data();
-    if (order.studentId !== req.user.uid) throw httpError(403, 'Accès refusé');
+    const collection = getCollection(orderType);
+    const orderRef = db.collection(collection).doc(orderId);
 
-    if (order.paymentStatus === 'pending' && order.paymentRef) {
-      try {
-        await confirmPayment(order.paymentRef);
-        order = (await orderRef.get()).data();
-      } catch (e) { console.error('Vérification du paiement échouée :', e.message); }
+    let snap = await orderRef.get();
+
+    if (!snap.exists) {
+      throw httpError(404, 'Commande introuvable');
     }
 
-    res.json({
-      orderId: snap.id,
+    let order = snap.data();
+
+    if (order.studentId !== req.user.uid) {
+      throw httpError(403, 'Accès refusé');
+    }
+
+    if (order.paymentStatus === 'paid') {
+      return res.json({
+        orderId,
+        orderType,
+        paymentStatus: 'paid',
+        status: order.status,
+        simulated: order.paymentProvider !== 'dhmad'
+      });
+    }
+
+    if (!isAccepted(order.status)) {
+      return res.json({
+        orderId,
+        orderType,
+        paymentStatus: order.paymentStatus || 'unpaid',
+        status: order.status || null,
+        simulated: order.paymentProvider !== 'dhmad'
+      });
+    }
+
+    // Interroger DHMAD uniquement pour les paiements en attente.
+    if (
+      order.paymentStatus === 'pending' &&
+      order.paymentRef &&
+      order.paymentProvider === 'dhmad'
+    ) {
+      try {
+        const details = await paymentService.getPaymentDetails(
+          order.paymentRef
+        );
+
+        if (isValidCompletedCharge(details, order, order.paymentRef)) {
+          const { already, order: paidOrder } =
+            await markOrderAsPaid(
+              orderRef,
+              order.paymentRef,
+              'dhmad'
+            );
+
+          if (!already) {
+            notifyPayment(paidOrder, orderId);
+          }
+
+          snap = await orderRef.get();
+          order = snap.data();
+        }
+      } catch (error) {
+        console.error(
+          'Vérification DHMAD échouée :',
+          error.message
+        );
+      }
+    }
+
+    return res.json({
+      orderId,
+      orderType,
       paymentStatus: order.paymentStatus || 'unpaid',
       status: order.status || null,
+      simulated: order.paymentProvider !== 'dhmad'
     });
-  } catch (err) { handle(res, next, err); }
+
+  } catch (error) {
+    handle(res, next, error);
+  }
 };
