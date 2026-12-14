@@ -1,55 +1,118 @@
 const nodemailer = require('nodemailer');
 
-let transporter = null;
+function getConfig() {
+  const user = process.env.SMTP_USER || process.env.EMAIL_USER;
+  const rawPass = process.env.SMTP_PASS || process.env.EMAIL_APP_PASSWORD;
+  if (!user || !rawPass) return null;
 
-function getTransporter() {
-  if (transporter) return transporter;
-  const { SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS } = process.env;
-  if (!SMTP_HOST || !SMTP_USER || !SMTP_PASS) return null;
-  transporter = nodemailer.createTransport({
-    host: SMTP_HOST,
-    port: Number(SMTP_PORT) || 587,
-    secure: Number(SMTP_PORT) === 465,
-    auth: { user: SMTP_USER, pass: SMTP_PASS },
-  });
-  return transporter;
+  const port = Number(process.env.SMTP_PORT || 587);
+  return {
+    host: process.env.SMTP_HOST || 'smtp.gmail.com',
+    port,
+    secure: port === 465,
+    auth: { user, pass: String(rawPass).replace(/\s+/g, '') },
+    from: process.env.EMAIL_FROM || `CampusSave <${user}>`,
+  };
 }
 
-const formatTnd = (v) =>
-  Number(v).toFixed(3).replace(/\.?0+$/, '').replace('.', ',') + ' TND';
+const escapeHtml = (value) =>
+  String(value ?? '').replace(/[&<>"']/g, (c) => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+  ));
 
-const shortId = (id) => '#' + String(id).slice(0, 6).toUpperCase();
+function formatMoney(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return '-';
+  const s = n.toFixed(3).replace(/0+$/, '').replace(/\.$/, '');
+  return `${s.replace('.', ',')} TND`;
+}
 
-// Reçu de paiement. Sans configuration SMTP, ne fait rien (le paiement n'est jamais bloqué).
-async function sendPaymentReceipt({ to, name, orderId, offerTitle, quantity, totalPrice, qrImage }) {
-  const t = getTransporter();
-  if (!t || !to) return false;
+async function sendPaymentReceipt({
+  to,
+  name,
+  orderId,
+  businessName,
+  offerTitle,
+  quantity,
+  totalPrice,
+  qrImage,
+}) {
+  const config = getConfig();
+  if (!config || !to) {
+    console.warn('E-mail non envoyé : configuration SMTP absente ou adresse manquante.');
+    return false;
+  }
 
-  const hasQr = typeof qrImage === 'string' && qrImage.startsWith('data:image');
-  const html = `
-    <div style="font-family:Arial,sans-serif;max-width:480px;margin:auto;color:#222">
-      <h2 style="color:#2e7d32">Paiement confirmé ✅</h2>
-      <p>Bonjour ${name || ''},</p>
-      <p>Nous avons bien reçu votre paiement. Merci d'avoir sauvé de la nourriture !</p>
-      <table style="width:100%;border-collapse:collapse;margin:16px 0">
-        <tr><td style="padding:6px 0;color:#666">Commande</td><td style="text-align:right"><b>${shortId(orderId)}</b></td></tr>
-        <tr><td style="padding:6px 0;color:#666">Produit</td><td style="text-align:right">${offerTitle || ''}</td></tr>
-        <tr><td style="padding:6px 0;color:#666">Quantité</td><td style="text-align:right">${quantity || 1}</td></tr>
-        <tr><td style="padding:6px 0;color:#666">Total payé</td><td style="text-align:right"><b>${formatTnd(totalPrice)}</b></td></tr>
-      </table>
-      <p>Présentez ce QR code au commerçant lors du retrait de votre commande.</p>
-      ${hasQr ? '<p style="text-align:center"><img src="cid:qrcode" alt="QR code" width="220" height="220"></p>' : '<p>Retrouvez votre QR code dans l\'application, rubrique Mes commandes.</p>'}
-      <p style="color:#888;font-size:12px">CampusSave : ensemble contre le gaspillage alimentaire.</p>
-    </div>`;
+  const transporter = nodemailer.createTransport({
+    host: config.host,
+    port: config.port,
+    secure: config.secure,
+    auth: config.auth,
+  });
 
-  await t.sendMail({
-    from: process.env.EMAIL_FROM || process.env.SMTP_USER,
+  const attachments = [];
+  let qrHtml = '';
+  const match =
+    typeof qrImage === 'string' && qrImage.match(/^data:image\/png;base64,(.+)$/);
+  if (match) {
+    attachments.push({
+      filename: 'qrcode.png',
+      content: match[1],
+      encoding: 'base64',
+      cid: 'campussave-qr',
+    });
+    qrHtml =
+      '<p>Présente ce QR code au commerçant pour récupérer ta commande :</p>' +
+      '<p><img src="cid:campussave-qr" width="200" height="200" alt="QR code"></p>';
+  }
+
+  const html =
+    '<div style="font-family:Arial,sans-serif;max-width:520px;margin:auto;color:#222">' +
+    '<h2 style="color:#2e7d32">Paiement confirmé ✅</h2>' +
+    `<p>Bonjour ${escapeHtml(name || '')},</p>` +
+    '<p>Ton paiement a bien été enregistré. Voici le récapitulatif :</p>' +
+    '<ul>' +
+    `<li><b>Offre :</b> ${escapeHtml(offerTitle || 'Commande CampusSave')}</li>` +
+    (businessName ? `<li><b>Commerce :</b> ${escapeHtml(businessName)}</li>` : '') +
+    (quantity ? `<li><b>Quantité :</b> ${escapeHtml(quantity)}</li>` : '') +
+    `<li><b>Total payé :</b> ${escapeHtml(formatMoney(totalPrice))}</li>` +
+    (orderId ? `<li><b>Commande :</b> ${escapeHtml(orderId)}</li>` : '') +
+    '</ul>' +
+    qrHtml +
+    '<p style="color:#777;font-size:12px">CampusSave : ensemble contre le gaspillage alimentaire.</p>' +
+    '</div>';
+
+  await transporter.sendMail({
+    from: config.from,
     to,
-    subject: 'Paiement confirmé : commande ' + shortId(orderId),
+    subject: 'CampusSave : paiement confirmé',
     html,
-    attachments: hasQr ? [{ filename: 'qrcode.png', path: qrImage, cid: 'qrcode' }] : [],
+    attachments,
   });
   return true;
 }
 
-module.exports = { sendPaymentReceipt };
+// Nom utilisé par le contrôleur de paiement de l'équipe.
+function sendPaymentConfirmationEmail({
+  to,
+  studentName,
+  businessName,
+  orderTitle,
+  quantity,
+  amount,
+  orderId,
+  qrImage,
+}) {
+  return sendPaymentReceipt({
+    to,
+    name: studentName,
+    orderId,
+    businessName,
+    offerTitle: orderTitle,
+    quantity,
+    totalPrice: amount,
+    qrImage,
+  });
+}
+
+module.exports = { sendPaymentReceipt, sendPaymentConfirmationEmail };
