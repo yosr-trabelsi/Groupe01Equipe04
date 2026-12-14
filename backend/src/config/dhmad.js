@@ -7,9 +7,6 @@ function getDhmadConfig() {
     process.env.DHMAD_BASE_URL || DEFAULT_BASE_URL
   ).replace(/\/+$/, '');
 
-  console.log('[DHMAD CONFIG] Base URL:', baseUrl);
-  console.log('[DHMAD CONFIG] API key loaded:', Boolean(apiKey));
-  console.log('[DHMAD CONFIG] API key prefix:', apiKey?.slice(0, 11));
 
   if (!apiKey) {
     throw Object.assign(
